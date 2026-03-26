@@ -15,6 +15,7 @@ from ..._tool_identity import is_reserved_synthetic_tool_namespace, tool_qualifi
 from ...items import TResponseInputItem
 from ...memory import SQLiteSession
 from ...memory.session_settings import SessionSettings, resolve_session_limit
+from ...run_context import RunContextWrapper
 
 
 class AdvancedSQLiteSession(SQLiteSession):
@@ -122,14 +123,19 @@ class AdvancedSQLiteSession(SQLiteSession):
 
         conn.commit()
 
-    async def add_items(self, items: list[TResponseInputItem]) -> None:
+    async def add_items(
+        self,
+        items: list[TResponseInputItem],
+        *,
+        wrapper: RunContextWrapper[Any] | None = None,
+    ) -> None:
         """Add items to the session.
 
         Args:
             items: The items to add to the session
         """
         # Add to base table first
-        await super().add_items(items)
+        await super().add_items(items, wrapper=wrapper)
 
         # Extract structure metadata with precise sequencing
         if items:
@@ -138,12 +144,15 @@ class AdvancedSQLiteSession(SQLiteSession):
     async def get_items(
         self,
         limit: int | None = None,
+        *,
+        wrapper: RunContextWrapper[Any] | None = None,
         branch_id: str | None = None,
     ) -> list[TResponseInputItem]:
         """Get items from current or specified branch.
 
         Args:
             limit: Maximum number of items to return. If None, uses session_settings.limit.
+            wrapper: Optional runtime wrapper for the current run context.
             branch_id: Branch to get items from. If None, uses current branch.
 
         Returns:

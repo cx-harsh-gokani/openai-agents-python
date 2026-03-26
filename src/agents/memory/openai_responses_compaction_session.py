@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from openai import AsyncOpenAI
 
 from ..models._openai_shared import get_default_openai_client
+from ..run_context import RunContextWrapper
 from .openai_conversations_session import OpenAIConversationsSession
 from .session import (
     OpenAIResponsesCompactionArgs,
@@ -22,6 +24,61 @@ logger = logging.getLogger("openai-agents.openai.compaction")
 DEFAULT_COMPACTION_THRESHOLD = 10
 
 OpenAIResponsesCompactionMode = Literal["previous_response_id", "input", "auto"]
+
+
+def _method_signature(method: Any) -> tuple[inspect.Parameter, ...]:
+    try:
+        return tuple(inspect.signature(method).parameters.values())
+    except (TypeError, ValueError):
+        return ()
+
+
+def _method_accepts_wrapper(method: Any) -> bool:
+    parameters = _method_signature(method)
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD or parameter.name == "wrapper"
+        for parameter in parameters
+    )
+
+
+def _method_accepts_limit(method: Any) -> bool:
+    parameters = _method_signature(method)
+    return any(
+        (
+            parameter.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            and parameter.name == "limit"
+        )
+        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+
+
+async def _delegate_get_items(
+    session: Session,
+    limit: int | None = None,
+    *,
+    wrapper: RunContextWrapper[Any] | None = None,
+) -> list[TResponseInputItem]:
+    accepts_wrapper = wrapper is not None and _method_accepts_wrapper(session.get_items)
+    accepts_limit = _method_accepts_limit(session.get_items)
+
+    if limit is None:
+        if accepts_wrapper:
+            return await session.get_items(wrapper=wrapper)
+        return await session.get_items()
+
+    if accepts_limit:
+        if accepts_wrapper:
+            return await session.get_items(limit=limit, wrapper=wrapper)
+        return await session.get_items(limit=limit)
+
+    if accepts_wrapper:
+        items = await session.get_items(wrapper=wrapper)
+    else:
+        items = await session.get_items()
+
+    return items[-limit:] if limit > 0 else []
 
 
 def select_compaction_candidate_items(
@@ -238,8 +295,17 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             f"candidates={len(self._compaction_candidate_items)})"
         )
 
-    async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
-        return await self.underlying_session.get_items(limit)
+    async def get_items(
+        self,
+        limit: int | None = None,
+        *,
+        wrapper: RunContextWrapper[Any] | None = None,
+    ) -> list[TResponseInputItem]:
+        return await _delegate_get_items(
+            self.underlying_session,
+            limit=limit,
+            wrapper=wrapper,
+        )
 
     async def _defer_compaction(self, response_id: str, store: bool | None = None) -> None:
         if self._deferred_response_id is not None:
@@ -267,8 +333,16 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
     def _clear_deferred_compaction(self) -> None:
         self._deferred_response_id = None
 
-    async def add_items(self, items: list[TResponseInputItem]) -> None:
-        await self.underlying_session.add_items(items)
+    async def add_items(
+        self,
+        items: list[TResponseInputItem],
+        *,
+        wrapper: RunContextWrapper[Any] | None = None,
+    ) -> None:
+        if wrapper is not None and _method_accepts_wrapper(self.underlying_session.add_items):
+            await self.underlying_session.add_items(items, wrapper=wrapper)
+        else:
+            await self.underlying_session.add_items(items)
         if self._compaction_candidate_items is not None:
             new_candidates = select_compaction_candidate_items(items)
             if new_candidates:

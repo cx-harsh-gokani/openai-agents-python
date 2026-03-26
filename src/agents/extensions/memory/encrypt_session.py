@@ -28,6 +28,7 @@ Usage::
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 from typing import Any, cast
 
@@ -39,6 +40,7 @@ from typing_extensions import Literal, TypedDict, TypeGuard
 from ...items import TResponseInputItem
 from ...memory.session import SessionABC
 from ...memory.session_settings import SessionSettings
+from ...run_context import RunContextWrapper
 
 
 class EncryptedEnvelope(TypedDict):
@@ -94,6 +96,62 @@ def _is_encrypted_envelope(item: object) -> TypeGuard[EncryptedEnvelope]:
         and "kid" in item
         and "v" in item
     )
+
+
+def _method_accepts_wrapper(method: Any) -> bool:
+    try:
+        parameters = tuple(inspect.signature(method).parameters.values())
+    except (TypeError, ValueError):
+        return False
+
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD or parameter.name == "wrapper"
+        for parameter in parameters
+    )
+
+
+def _method_accepts_limit(method: Any) -> bool:
+    try:
+        parameters = tuple(inspect.signature(method).parameters.values())
+    except (TypeError, ValueError):
+        return False
+
+    return any(
+        (
+            parameter.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            and parameter.name == "limit"
+        )
+        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+
+
+async def _delegate_get_items(
+    session: SessionABC,
+    limit: int | None = None,
+    *,
+    wrapper: RunContextWrapper[Any] | None = None,
+) -> list[TResponseInputItem]:
+    accepts_wrapper = wrapper is not None and _method_accepts_wrapper(session.get_items)
+    accepts_limit = _method_accepts_limit(session.get_items)
+
+    if limit is None:
+        if accepts_wrapper:
+            return await session.get_items(wrapper=wrapper)
+        return await session.get_items()
+
+    if accepts_limit:
+        if accepts_wrapper:
+            return await session.get_items(limit=limit, wrapper=wrapper)
+        return await session.get_items(limit=limit)
+
+    if accepts_wrapper:
+        items = await session.get_items(wrapper=wrapper)
+    else:
+        items = await session.get_items()
+
+    return items[-limit:] if limit > 0 else []
 
 
 class EncryptedSession(SessionABC):
@@ -170,8 +228,17 @@ class EncryptedSession(SessionABC):
         except (InvalidToken, KeyError):
             return None
 
-    async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
-        encrypted_items = await self.underlying_session.get_items(limit)
+    async def get_items(
+        self,
+        limit: int | None = None,
+        *,
+        wrapper: RunContextWrapper[Any] | None = None,
+    ) -> list[TResponseInputItem]:
+        encrypted_items = await _delegate_get_items(
+            self.underlying_session,
+            limit=limit,
+            wrapper=wrapper,
+        )
         valid_items: list[TResponseInputItem] = []
         for enc in encrypted_items:
             item = self._unwrap(enc)
@@ -179,9 +246,21 @@ class EncryptedSession(SessionABC):
                 valid_items.append(item)
         return valid_items
 
-    async def add_items(self, items: list[TResponseInputItem]) -> None:
+    async def add_items(
+        self,
+        items: list[TResponseInputItem],
+        *,
+        wrapper: RunContextWrapper[Any] | None = None,
+    ) -> None:
         wrapped: list[EncryptedEnvelope] = [self._wrap(it) for it in items]
-        await self.underlying_session.add_items(cast(list[TResponseInputItem], wrapped))
+        wrapped_items = cast(list[TResponseInputItem], wrapped)
+        if wrapper is not None and _method_accepts_wrapper(self.underlying_session.add_items):
+            await self.underlying_session.add_items(
+                wrapped_items,
+                wrapper=wrapper,
+            )
+        else:
+            await self.underlying_session.add_items(wrapped_items)
 
     async def pop_item(self) -> TResponseInputItem | None:
         while True:
