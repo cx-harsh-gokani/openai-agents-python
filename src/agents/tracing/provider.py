@@ -188,9 +188,22 @@ class TraceProvider(ABC):
     ) -> Span[TSpanData]:
         """Create a new span."""
 
-    @abstractmethod
+    def force_flush(self) -> None:
+        """Force all registered processors to flush their buffers immediately.
+
+        The default implementation is a no-op so that existing
+        ``TraceProvider`` subclasses continue to work without modification.
+        Override this in your provider if you need custom flush behaviour.
+        """
+        pass
+
     def shutdown(self) -> None:
-        """Clean up any resources used by the provider."""
+        """Clean up any resources used by the provider.
+
+        The default implementation is a no-op for the same backward-
+        compatibility reasons as :meth:`force_flush`.
+        """
+        pass
 
 
 class DefaultTraceProvider(TraceProvider):
@@ -364,6 +377,13 @@ class DefaultTraceProvider(TraceProvider):
             tracing_api_key=tracing_api_key,
             trace_metadata=trace_metadata,
         )
+
+    def force_flush(self) -> None:
+        """Force all processors to flush their buffers immediately."""
+        self._refresh_disabled_flag()
+        if self._disabled:
+            return
+        self._multi_processor.force_flush()
 
     def shutdown(self) -> None:
         if self._disabled:

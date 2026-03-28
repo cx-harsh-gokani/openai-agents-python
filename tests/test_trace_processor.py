@@ -835,3 +835,103 @@ def test_truncate_string_for_json_limit_handles_escape_heavy_input():
     assert truncated.endswith(exporter._OPENAI_TRACING_STRING_TRUNCATION_SUFFIX)
     assert exporter._value_json_size_bytes(truncated) <= max_bytes
     exporter.close()
+
+
+def test_flush_traces_calls_provider_force_flush():
+    """Test that flush_traces() delegates to the global trace provider's force_flush()."""
+    from unittest.mock import MagicMock, patch
+
+    mock_provider = MagicMock()
+
+    with patch("agents.tracing.get_trace_provider", return_value=mock_provider):
+        from agents.tracing import flush_traces
+
+        flush_traces()
+
+    mock_provider.force_flush.assert_called_once()
+
+
+def test_flush_traces_importable_from_agents():
+    """Test that flush_traces is importable from the top-level agents package."""
+    from agents import flush_traces
+
+    assert callable(flush_traces)
+
+
+def test_flush_traces_tolerates_provider_without_override():
+    """Test that flush_traces() is safe with a TraceProvider that does not override force_flush."""
+    from unittest.mock import patch
+
+    from agents.tracing import flush_traces
+    from agents.tracing.provider import TraceProvider
+
+    class MinimalProvider(TraceProvider):
+        """A provider that only implements the required abstract methods."""
+
+        def register_processor(self, processor):
+            pass
+
+        def set_processors(self, processors):
+            pass
+
+        def get_current_trace(self):
+            return None
+
+        def get_current_span(self):
+            return None
+
+        def set_disabled(self, disabled):
+            pass
+
+        def time_iso(self):
+            return ""
+
+        def gen_trace_id(self):
+            return "t"
+
+        def gen_span_id(self):
+            return "s"
+
+        def gen_group_id(self):
+            return "g"
+
+        def create_trace(  # type: ignore[override]
+            self,
+            name: str,
+            trace_id: str | None = None,
+            group_id: str | None = None,
+            metadata: dict[str, Any] | None = None,
+            disabled: bool = False,
+            tracing: Any = None,
+        ) -> Any:
+            raise NotImplementedError
+
+        def create_span(  # type: ignore[override]
+            self,
+            span_data: Any,
+            span_id: str | None = None,
+            parent: Any = None,
+            disabled: bool = False,
+        ) -> Any:
+            raise NotImplementedError
+
+    provider = MinimalProvider()
+    with patch("agents.tracing.get_trace_provider", return_value=provider):
+        # Should not raise - force_flush has a default no-op implementation
+        flush_traces()
+
+
+def test_force_flush_respects_disabled_flag():
+    """Test that force_flush() skips processing when tracing is disabled."""
+    from unittest.mock import MagicMock
+
+    from agents.tracing.provider import DefaultTraceProvider
+
+    provider = DefaultTraceProvider()
+    mock_processor = MagicMock()
+    provider.register_processor(mock_processor)
+
+    provider.set_disabled(True)
+    provider.force_flush()
+
+    mock_processor.force_flush.assert_not_called()
