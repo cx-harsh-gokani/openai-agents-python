@@ -885,3 +885,132 @@ def test_function_with_annotated_field_multiple_constraints():
 
     with pytest.raises(ValidationError):  # zero factor
         fs.params_pydantic_model(**{"score": 50, "factor": 0.0})
+
+
+def test_bound_method_self_not_in_schema():
+    """Test that bound methods work normally (Python already strips self)."""
+
+    class MyTools:
+        def greet(self, name: str) -> str:
+            return f"Hello, {name}"
+
+    obj = MyTools()
+    fs = function_schema(obj.greet, use_docstring_info=False)
+    props = fs.params_json_schema.get("properties", {})
+    assert "self" not in props
+    assert "name" in props
+    assert fs.params_json_schema.get("required") == ["name"]
+
+
+def test_unbound_cls_param_skipped():
+    """Test that unbound classmethods with unannotated cls have cls skipped."""
+
+    # Simulate a function whose first param is named cls with no annotation
+    code = compile("def greet(cls, name: str) -> str: ...", "<test>", "exec")
+    ns: dict[str, Any] = {}
+    exec(code, ns)  # noqa: S102
+    fn = ns["greet"]
+    fn.__annotations__ = {"name": str, "return": str}
+
+    fs = function_schema(fn, use_docstring_info=False)
+    props = fs.params_json_schema.get("properties", {})
+    assert "cls" not in props
+    assert "name" in props
+    assert fs.self_or_cls_skipped is True
+    assert "cls" not in fs.signature.parameters
+
+
+def test_bound_method_with_context_second_param():
+    """Test that bound methods with RunContextWrapper as second param work correctly."""
+
+    class MyTools:
+        def greet(self, ctx: RunContextWrapper[None], name: str) -> str:
+            return f"Hello, {name}"
+
+    obj = MyTools()
+    fs = function_schema(obj.greet, use_docstring_info=False)
+    props = fs.params_json_schema.get("properties", {})
+    # self is already stripped by Python for bound methods
+    assert "self" not in props
+    assert "ctx" not in props
+    assert "name" in props
+    assert fs.takes_context is True
+
+
+def test_method_context_not_immediately_after_self_raises():
+    """Test that RunContextWrapper at position 3+ (not immediately after self) raises UserError."""
+
+    class MyTools:
+        def greet(self, name: str, ctx: RunContextWrapper[None]) -> str:
+            return f"Hello, {name}"
+
+    obj = MyTools()
+    with pytest.raises(UserError, match="non-first position"):
+        function_schema(obj.greet, use_docstring_info=False)
+
+
+def test_unbound_method_self_skipped_with_context():
+    """Test that unbound methods with self+context have self skipped and context recognized."""
+
+    # Simulate an unbound method with self as first param
+    code = compile(
+        "def greet(self, ctx, name: str) -> str: ...", "<test>", "exec"
+    )
+    ns: dict[str, Any] = {}
+    exec(code, ns)  # noqa: S102
+    fn = ns["greet"]
+    fn.__annotations__ = {"ctx": RunContextWrapper[None], "name": str, "return": str}
+
+    fs = function_schema(fn, use_docstring_info=False)
+    props = fs.params_json_schema.get("properties", {})
+    assert "self" not in props
+    assert "ctx" not in props
+    assert "name" in props
+    assert fs.self_or_cls_skipped is True
+    assert fs.takes_context is True
+    assert "self" not in fs.signature.parameters
+
+
+def test_unbound_method_to_call_args_alignment():
+    """Test that to_call_args produces correct args when self was skipped."""
+
+    code = compile("def greet(self, name: str, count: int = 1) -> str: ...", "<test>", "exec")
+    ns: dict[str, Any] = {}
+    exec(code, ns)  # noqa: S102
+    fn = ns["greet"]
+    fn.__annotations__ = {"name": str, "count": int, "return": str}
+
+    fs = function_schema(fn, use_docstring_info=False)
+    assert fs.self_or_cls_skipped is True
+
+    parsed = fs.params_pydantic_model(name="world", count=3)
+    args, kwargs = fs.to_call_args(parsed)
+    assert args == ["world", 3]
+    assert kwargs == {}
+
+
+def test_decorator_pattern_does_not_raise():
+    """Test that function_schema works on unbound methods (decorator pattern)."""
+
+    # This simulates @function_tool applied at class definition time
+    class MyTools:
+        def search(self, query: str) -> str:
+            return query
+
+    # At decoration time, MyTools.search is unbound
+    fs = function_schema(MyTools.search, use_docstring_info=False)
+    props = fs.params_json_schema.get("properties", {})
+    assert "self" not in props
+    assert "query" in props
+    assert fs.self_or_cls_skipped is True
+
+
+def test_regular_unannotated_first_param_still_included():
+    """Test that a regular unannotated first param (not self/cls) is still included."""
+
+    def process(data, flag: bool = False) -> str:
+        return str(data)
+
+    fs = function_schema(process, use_docstring_info=False)
+    props = fs.params_json_schema.get("properties", {})
+    assert "data" in props
