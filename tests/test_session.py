@@ -672,6 +672,219 @@ async def test_session_settings_resolve():
 
 
 @pytest.mark.asyncio
+async def test_sqlite_session_user_association():
+    """Test that sessions can be associated with users via user_id."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "test_users.db"
+
+        # Create sessions for user_1
+        session_a = SQLiteSession("session_a", db_path, user_id="user_1")
+        session_b = SQLiteSession("session_b", db_path, user_id="user_1")
+        # Create a session for user_2
+        session_c = SQLiteSession("session_c", db_path, user_id="user_2")
+        # Create a session without a user
+        session_d = SQLiteSession("session_d", db_path)
+
+        # Add items to trigger session/user creation
+        items: list[TResponseInputItem] = [{"role": "user", "content": "Hello"}]
+        await session_a.add_items(items)
+        await session_b.add_items(items)
+        await session_c.add_items(items)
+        await session_d.add_items(items)
+
+        # Query sessions for user_1
+        user_1_sessions = await session_a.get_sessions_for_user("user_1")
+        assert set(user_1_sessions) == {"session_a", "session_b"}
+
+        # Query sessions for user_2
+        user_2_sessions = await session_a.get_sessions_for_user("user_2")
+        assert user_2_sessions == ["session_c"]
+
+        # Query sessions for non-existent user
+        empty_sessions = await session_a.get_sessions_for_user("user_999")
+        assert empty_sessions == []
+
+        session_a.close()
+        session_b.close()
+        session_c.close()
+        session_d.close()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_session_get_sessions_for_user_pagination():
+    """Test limit and offset pagination on get_sessions_for_user."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "test_pagination.db"
+        items: list[TResponseInputItem] = [{"role": "user", "content": "hi"}]
+
+        # Create 5 sessions for the same user, adding items sequentially so
+        # updated_at ordering is deterministic (most recent last).
+        session_ids = [f"s{i}" for i in range(5)]
+        sessions = []
+        for sid in session_ids:
+            s = SQLiteSession(sid, db_path, user_id="paginated_user")
+            await s.add_items(items)
+            sessions.append(s)
+
+        ref = sessions[0]  # any session instance sharing the same db
+
+        # Without limit — returns all 5
+        all_ids = await ref.get_sessions_for_user("paginated_user")
+        assert len(all_ids) == 5
+
+        # limit=2 — returns the 2 most recently updated
+        page1 = await ref.get_sessions_for_user("paginated_user", limit=2)
+        assert len(page1) == 2
+
+        # limit=2, offset=2 — next page
+        page2 = await ref.get_sessions_for_user("paginated_user", limit=2, offset=2)
+        assert len(page2) == 2
+
+        # limit=2, offset=4 — last page (only 1 left)
+        page3 = await ref.get_sessions_for_user("paginated_user", limit=2, offset=4)
+        assert len(page3) == 1
+
+        # All pages together should cover all session ids
+        assert set(page1 + page2 + page3) == set(session_ids)
+
+        # offset beyond total — empty
+        empty = await ref.get_sessions_for_user("paginated_user", offset=10)
+        assert empty == []
+
+        for s in sessions:
+            s.close()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_session_user_id_attribute():
+    """Test that user_id is correctly stored on the session instance."""
+    session_with_user = SQLiteSession("s1", user_id="alice")
+    assert session_with_user.user_id == "alice"
+
+    session_without_user = SQLiteSession("s2")
+    assert session_without_user.user_id is None
+
+    session_with_user.close()
+    session_without_user.close()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_create_session():
+    """Test create_session generates a UUID session_id and persists user and session."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "test_create.db"
+
+        session = await SQLiteSession.create_session("alice", db_path=db_path)
+
+        # session_id should be a valid UUID
+        import uuid
+
+        uuid.UUID(session.session_id)  # raises if not valid
+        assert session.user_id == "alice"
+
+        # Session should be queryable via get_sessions_for_user
+        sessions = await session.get_sessions_for_user("alice")
+        assert session.session_id in sessions
+
+        # Adding items should work normally
+        items: list[TResponseInputItem] = [{"role": "user", "content": "Hello"}]
+        await session.add_items(items)
+        retrieved = await session.get_items()
+        assert len(retrieved) == 1
+        assert retrieved[0]["content"] == "Hello"
+
+        session.close()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_get_sessions():
+    """Test get_sessions retrieves all sessions for a user."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "test_get.db"
+
+        # Create sessions for bob
+        s1 = await SQLiteSession.create_session("bob", db_path=db_path)
+        s2 = await SQLiteSession.create_session("bob", db_path=db_path)
+        # Create a session for eve
+        await SQLiteSession.create_session("eve", db_path=db_path)
+
+        # Add items to s1
+        items: list[TResponseInputItem] = [{"role": "user", "content": "Hi Bob"}]
+        await s1.add_items(items)
+        s1.close()
+        s2.close()
+
+        # Retrieve bob's sessions
+        bob_sessions = await SQLiteSession.get_sessions("bob", db_path=db_path)
+        assert len(bob_sessions) == 2
+        session_ids = {s.session_id for s in bob_sessions}
+        assert s1.session_id in session_ids
+        assert s2.session_id in session_ids
+
+        # Each returned session should be usable
+        for s in bob_sessions:
+            assert s.user_id == "bob"
+            if s.session_id == s1.session_id:
+                history = await s.get_items()
+                assert len(history) == 1
+                assert history[0]["content"] == "Hi Bob"
+            s.close()
+
+        # Non-existent user returns empty list
+        empty = await SQLiteSession.get_sessions("nobody", db_path=db_path)
+        assert empty == []
+
+
+@pytest.mark.asyncio
+async def test_sqlite_get_sessions_pagination():
+    """Test get_sessions supports limit and offset."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "test_pagination_get.db"
+
+        created = []
+        for _ in range(5):
+            s = await SQLiteSession.create_session("paguser", db_path=db_path)
+            created.append(s)
+            s.close()
+
+        page1 = await SQLiteSession.get_sessions("paguser", db_path=db_path, limit=2)
+        assert len(page1) == 2
+
+        page2 = await SQLiteSession.get_sessions("paguser", db_path=db_path, limit=2, offset=2)
+        assert len(page2) == 2
+
+        page3 = await SQLiteSession.get_sessions("paguser", db_path=db_path, limit=2, offset=4)
+        assert len(page3) == 1
+
+        all_ids = {s.session_id for s in page1 + page2 + page3}
+        assert all_ids == {s.session_id for s in created}
+
+        for s in page1 + page2 + page3:
+            s.close()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_create_multiple_sessions_for_user():
+    """Test creating multiple sessions for the same user."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "test_multi.db"
+
+        s1 = await SQLiteSession.create_session("charlie", db_path=db_path)
+        s2 = await SQLiteSession.create_session("charlie", db_path=db_path)
+
+        assert s1.session_id != s2.session_id
+        assert s1.user_id == s2.user_id == "charlie"
+
+        sessions = await SQLiteSession.get_sessions("charlie", db_path=db_path)
+        assert {s.session_id for s in sessions} == {s1.session_id, s2.session_id}
+
+        s1.close()
+        s2.close()
+        for s in sessions:
+            s.close()
+
+
+@pytest.mark.asyncio
 async def test_runner_with_session_settings_override():
     """Test that RunConfig can override session's default settings."""
     from agents.memory import SessionSettings

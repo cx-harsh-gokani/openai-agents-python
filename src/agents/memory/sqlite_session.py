@@ -4,6 +4,7 @@ import asyncio
 import json
 import sqlite3
 import threading
+import uuid
 from pathlib import Path
 
 from ..items import TResponseInputItem
@@ -27,6 +28,8 @@ class SQLiteSession(SessionABC):
         db_path: str | Path = ":memory:",
         sessions_table: str = "agent_sessions",
         messages_table: str = "agent_messages",
+        users_table: str = "agent_users",
+        user_id: str | None = None,
         session_settings: SessionSettings | None = None,
     ):
         """Initialize the SQLite session.
@@ -37,14 +40,19 @@ class SQLiteSession(SessionABC):
             sessions_table: Name of the table to store session metadata. Defaults to
                 'agent_sessions'
             messages_table: Name of the table to store message data. Defaults to 'agent_messages'
+            users_table: Name of the table to store user metadata. Defaults to 'agent_users'
+            user_id: Optional user identifier to associate this session with a user.
+                When provided, the session will be linked to the user in the agent_users table.
             session_settings: Session configuration settings including default limit for
                 retrieving items. If None, uses default SessionSettings().
         """
         self.session_id = session_id
+        self.user_id = user_id
         self.session_settings = session_settings or SessionSettings()
         self.db_path = db_path
         self.sessions_table = sessions_table
         self.messages_table = messages_table
+        self.users_table = users_table
         self._local = threading.local()
         self._lock = threading.Lock()
 
@@ -84,11 +92,32 @@ class SQLiteSession(SessionABC):
         """Initialize the database schema for a specific connection."""
         conn.execute(
             f"""
-            CREATE TABLE IF NOT EXISTS {self.sessions_table} (
-                session_id TEXT PRIMARY KEY,
+            CREATE TABLE IF NOT EXISTS {self.users_table} (
+                user_id TEXT PRIMARY KEY,
+                metadata TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
+        """
+        )
+
+        conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {self.sessions_table} (
+                session_id TEXT PRIMARY KEY,
+                user_id TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES {self.users_table} (user_id)
+                    ON DELETE SET NULL
+            )
+        """
+        )
+
+        conn.execute(
+            f"""
+            CREATE INDEX IF NOT EXISTS idx_{self.sessions_table}_user_id
+            ON {self.sessions_table} (user_id)
         """
         )
 
@@ -183,12 +212,22 @@ class SQLiteSession(SessionABC):
             conn = self._get_connection()
 
             with self._lock if self._is_memory_db else threading.Lock():
+                # Ensure user exists if user_id is provided
+                if self.user_id is not None:
+                    conn.execute(
+                        f"""
+                        INSERT OR IGNORE INTO {self.users_table} (user_id) VALUES (?)
+                    """,
+                        (self.user_id,),
+                    )
+
                 # Ensure session exists
                 conn.execute(
                     f"""
-                    INSERT OR IGNORE INTO {self.sessions_table} (session_id) VALUES (?)
+                    INSERT OR IGNORE INTO {self.sessions_table} (session_id, user_id)
+                    VALUES (?, ?)
                 """,
-                    (self.session_id,),
+                    (self.session_id, self.user_id),
                 )
 
                 # Add items
@@ -272,6 +311,180 @@ class SQLiteSession(SessionABC):
                 conn.commit()
 
         await asyncio.to_thread(_clear_session_sync)
+
+    @classmethod
+    async def create_session(
+        cls,
+        user_id: str,
+        db_path: str | Path = ":memory:",
+        sessions_table: str = "agent_sessions",
+        messages_table: str = "agent_messages",
+        users_table: str = "agent_users",
+        session_settings: SessionSettings | None = None,
+    ) -> SQLiteSession:
+        """Create a new session for a user with an auto-generated session ID.
+
+        Args:
+            user_id: The user identifier to associate with the new session.
+            db_path: Path to the SQLite database file. Defaults to ':memory:'.
+            sessions_table: Name of the sessions table. Defaults to 'agent_sessions'.
+            messages_table: Name of the messages table. Defaults to 'agent_messages'.
+            users_table: Name of the users table. Defaults to 'agent_users'.
+            session_settings: Session configuration settings.
+
+        Returns:
+            A new SQLiteSession instance with an auto-generated session_id.
+        """
+        session_id = str(uuid.uuid4())
+        session = cls(
+            session_id=session_id,
+            db_path=db_path,
+            sessions_table=sessions_table,
+            messages_table=messages_table,
+            users_table=users_table,
+            user_id=user_id,
+            session_settings=session_settings,
+        )
+
+        def _persist_session():
+            conn = session._get_connection()
+            with session._lock if session._is_memory_db else threading.Lock():
+                conn.execute(
+                    f"INSERT OR IGNORE INTO {users_table} (user_id) VALUES (?)",
+                    (user_id,),
+                )
+                conn.execute(
+                    f"INSERT INTO {sessions_table} (session_id, user_id) VALUES (?, ?)",
+                    (session_id, user_id),
+                )
+                conn.commit()
+
+        await asyncio.to_thread(_persist_session)
+        return session
+
+    @classmethod
+    async def get_sessions(
+        cls,
+        user_id: str,
+        db_path: str | Path = ":memory:",
+        sessions_table: str = "agent_sessions",
+        messages_table: str = "agent_messages",
+        users_table: str = "agent_users",
+        session_settings: SessionSettings | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[SQLiteSession]:
+        """Retrieve all sessions for a user.
+
+        Args:
+            user_id: The user identifier to look up sessions for.
+            db_path: Path to the SQLite database file. Defaults to ':memory:'.
+            sessions_table: Name of the sessions table. Defaults to 'agent_sessions'.
+            messages_table: Name of the messages table. Defaults to 'agent_messages'.
+            users_table: Name of the users table. Defaults to 'agent_users'.
+            session_settings: Session configuration settings.
+            limit: Maximum number of sessions to return. If None, returns all sessions.
+            offset: Number of sessions to skip before returning results. Defaults to 0.
+
+        Returns:
+            List of SQLiteSession instances belonging to the user, ordered by most
+            recently updated first.
+        """
+        # Use a temporary instance to access the DB and query session IDs
+        probe = cls(
+            session_id="__probe__",
+            db_path=db_path,
+            sessions_table=sessions_table,
+            messages_table=messages_table,
+            users_table=users_table,
+            user_id=user_id,
+            session_settings=session_settings,
+        )
+
+        def _fetch_ids():
+            conn = probe._get_connection()
+            with probe._lock if probe._is_memory_db else threading.Lock():
+                if limit is None:
+                    cursor = conn.execute(
+                        f"""
+                        SELECT session_id FROM {sessions_table}
+                        WHERE user_id = ?
+                        ORDER BY updated_at DESC
+                        LIMIT -1 OFFSET ?
+                        """,
+                        (user_id, offset),
+                    )
+                else:
+                    cursor = conn.execute(
+                        f"""
+                        SELECT session_id FROM {sessions_table}
+                        WHERE user_id = ?
+                        ORDER BY updated_at DESC
+                        LIMIT ? OFFSET ?
+                        """,
+                        (user_id, limit, offset),
+                    )
+                return [row[0] for row in cursor.fetchall()]
+
+        session_ids = await asyncio.to_thread(_fetch_ids)
+        probe.close()
+
+        return [
+            cls(
+                session_id=sid,
+                db_path=db_path,
+                sessions_table=sessions_table,
+                messages_table=messages_table,
+                users_table=users_table,
+                user_id=user_id,
+                session_settings=session_settings,
+            )
+            for sid in session_ids
+        ]
+
+    async def get_sessions_for_user(
+        self,
+        user_id: str,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[str]:
+        """Retrieve session IDs associated with a given user.
+
+        Args:
+            user_id: The user identifier to look up sessions for.
+            limit: Maximum number of session IDs to return. If None, returns all sessions.
+            offset: Number of sessions to skip before returning results. Defaults to 0.
+
+        Returns:
+            List of session IDs belonging to the user, ordered by most recently updated first.
+        """
+
+        def _get_sessions_sync():
+            conn = self._get_connection()
+            with self._lock if self._is_memory_db else threading.Lock():
+                if limit is None:
+                    cursor = conn.execute(
+                        f"""
+                        SELECT session_id FROM {self.sessions_table}
+                        WHERE user_id = ?
+                        ORDER BY updated_at DESC
+                        LIMIT -1 OFFSET ?
+                        """,
+                        (user_id, offset),
+                    )
+                else:
+                    cursor = conn.execute(
+                        f"""
+                        SELECT session_id FROM {self.sessions_table}
+                        WHERE user_id = ?
+                        ORDER BY updated_at DESC
+                        LIMIT ? OFFSET ?
+                        """,
+                        (user_id, limit, offset),
+                    )
+                return [row[0] for row in cursor.fetchall()]
+
+        return await asyncio.to_thread(_get_sessions_sync)
 
     def close(self) -> None:
         """Close the database connection."""
